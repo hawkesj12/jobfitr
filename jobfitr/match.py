@@ -79,9 +79,48 @@ SENIORITY_PREFIXES = (
 # whether a heavily-matching listing with an unrecognisable title is a keyword-stuffed
 # impostor or a genuinely good job under an odd name is not something the arithmetic can
 # see. That is what the judged comparison is for.
-_TIER_EXACT = 100
-_TIER_ALL_WORDS = 80
-_TIER_CORE = 60
+# THE LADDER, rebuilt 2026-08-11 after measuring what shapes a match ACTUALLY takes
+# across all 57 profiles on frozen-8k.db. The old four rungs described three shapes and
+# left 51.5% of every board unordered; these six each hold a real, counted population:
+#
+#     100  your role, AT YOUR LEVEL                  1,662 pairs   4.4%
+#      75  your role, a different level              2,932         7.8%
+#      55  all your words, but a different role      6,951        18.6%
+#      35  shares the head noun only                11,453        30.6%
+#      15  some words overlap                        7,820        20.9%
+#       0  nothing                                     932         2.5%
+#
+# What this replaced and why: the old 100 was 12% of the board (a mass tie), the old 60
+# "same role different seniority" held 76 pairs and was effectively unreachable once the
+# root was consulted, and the two biggest groups — 51.5% of everything — scored a flat 30
+# or a flat 0 with no ordering inside them at all.
+#
+# EXACT AND DECORATED ARE ONE RUNG, not two. A draft split them, and the only thing that
+# separated them was decoration: "Senior AI Engineer" against "Senior AI Engineer
+# (Remote)". Measured over the 1,213 pairs in that gap, the extra words are levels
+# (ii/i/iii — now read as levels, see _level_of), boilerplate (remote, full time), or a
+# DEPARTMENT: "Forward Deployed Engineer, Legal / Finance / Compliance". Charging a rung
+# for a department the user never mentioned invents a preference they did not express,
+# and the distinction was too thin to state in one sentence — which is the bar, because
+# an independent reader has to follow the prose and land on the same number.
+#
+# THE GAPS ARE SIZED BY WHAT BOOST EVIDENCE CAN OVERTURN, measured on frozen-8k:
+#
+#     a 10-point gap is bridged by 31.1% of listings on boosts alone
+#        15                        26.5%
+#        20                        20.6%
+#        25                        13.6%   <- the gap under the top rung
+#
+# So the thing the user actually typed sits 25 clear of everything else: only one listing
+# in seven can climb over it on keywords, where at 10 points one in three could.
+_TIER_ROLE_LEVEL = 100
+_TIER_ROLE = 75
+_TIER_ALL_WORDS = 55
+_TIER_HEAD_NOUN = 35
+_TIER_OVERLAP = 15
+# Unchanged. Only consulted when NO title the user named scored at all, so it cannot
+# outrank a real match; sitting between the head-noun and word-overlap rungs is
+# deliberate — a title the model proposed is better evidence than a shared stray word.
 _TIER_RELATED = 30
 _TIER_NONE = 0
 
@@ -299,12 +338,81 @@ def _strip_seniority(normalised: str) -> str:
 # — the interview asks the model for it explicitly, and the answer
 # arrives as `related_titles`.
 # ═══════════════════════════════════════════════════════════════
-def title_points(user_title: str, job_title: str) -> int:
+def title_points(user_title: str, job_title: str, job_title_root: str = "") -> int:
+    """One user title against one job title. The two-argument primitive — `title_score`
+    is what production calls, because it also applies the suggestion precedence."""
     got = norm_key(job_title)
-    return _tier(_prepared(user_title), got, set(got.split())) if got else _TIER_NONE
+    if not got:
+        return _TIER_NONE
+    return _tier(
+        _prepared(user_title), got, set(got.split()), _surfaces(got, job_title_root)
+    )
+
+
+# `Software Engineer II` states a level as surely as `Senior Software Engineer` does, and
+# reading only the word-prefixes scored 199 pairs as "no level stated" while the level sat
+# in plain sight. The engine reports these as `title_level`; this file cannot import it
+# (pure stdlib, deliberately) but it does not need to — the token is right there in the
+# words the root dropped.
+_LEVEL_TOKENS = frozenset("i ii iii iv v vi 1 2 3 4 5 6".split())
+
+# Words that say something about the LEVEL rather than the role, and so cannot on their
+# own be evidence that two titles are related.
+_NOT_ROLE_WORDS = _LEVEL_TOKENS | frozenset(SENIORITY_PREFIXES)
+
+
+def _level_of(key: str, root: str, lead: str | None) -> str | None:
+    """The level a title states, or None. A seniority WORD (senior/staff/principal) and a
+    level NUMERAL (II, 3) are the same kind of claim, so they compare as one value: a
+    want of `Senior AI Engineer` against a job of `AI Engineer II` is the same role at a
+    DIFFERENT level, which is the 75 rung, not the 100 one."""
+    if lead:
+        return lead
+    dropped = set(key.split()) - set(root.split())
+    return next(
+        (t for t in dropped if t in _LEVEL_TOKENS or t in SENIORITY_PREFIXES), None
+    )
+
+
+@lru_cache(maxsize=4096)
+def _surfaces(got: str, job_title_root: str) -> tuple[tuple[str, str | None], ...]:
+    """Every (root, level) reading of one job title, as a deduped tuple.
+
+    TWO readings, not one, and this is the load-bearing part. The engine's `title_root`
+    is a real parser — it understands "(FDE)" and "II" — but it is not a superset of a
+    naive seniority strip: for "Foundation Model Data, Software Engineer" it returns a
+    root whose head noun is not "engineer", so trusting it ALONE dropped 320 pairs a
+    rung. Both readings are offered to `_tier` and the best one wins, which is the same
+    max property the root change originally shipped with (10,452 pairs raised, 0
+    lowered) and is pinned by test_the_root_title_can_only_ever_raise_a_score.
+
+    Cached on the job title, so a board of 5,300 candidates parses each one once no
+    matter how many user titles are scored against it.
+    """
+    lead, stripped = _split_seniority(got)
+    roots = [stripped]
+    engine = norm_key(job_title_root)
+    if engine and engine != stripped:
+        roots.append(engine)
+    # The level is found by DIFFERENCE against the root, not by position. "AI Product
+    # Builder, Senior" carries its level at the END, where a leading-prefix test cannot
+    # see it, and that is the exact shape that scored a rung low for someone who asked
+    # for "Senior AI Product Builder" — same words, same role, same level, marked down
+    # for its punctuation.
+    return tuple((r, _level_of(got, r, lead)) for r in roots)
 
 
 @lru_cache(maxsize=512)
+def _split_seniority(normalised: str) -> tuple[str | None, str]:
+    """(seniority, rest). The seniority token this file can see WITHOUT importing the
+    engine — `match.py` is deliberately pure-stdlib, and the job side already arrives
+    pre-parsed as `title_root`, so only the user's own wording needs handling here."""
+    for prefix in SENIORITY_PREFIXES:
+        if normalised.startswith(prefix + " "):
+            return prefix, normalised[len(prefix) + 1 :]
+    return None, normalised
+
+
 def _prepared(title: str) -> tuple[str, frozenset[str], str]:
     """A title reduced to the three forms the tiers compare against.
 
@@ -320,24 +428,65 @@ def _prepared(title: str) -> tuple[str, frozenset[str], str]:
     cache into a leak.
     """
     key = norm_key(title)
-    return key, frozenset(key.split()), _strip_seniority(key)
+    lead, root = _split_seniority(key)
+    return key, frozenset(key.split()), root, _level_of(key, root, lead)
 
 
-def _tier(want: tuple[str, frozenset[str], str], got: str, got_words: set) -> int:
-    """The three tiers, against a job title that is ALREADY normalised.
+def _tier(want, got: str, got_words: set, surfaces) -> int:
+    """One user title against one job title, both ALREADY normalised.
 
     Split out so the caller normalises the job side once per candidate rather than once
-    per (candidate × user title) — the other half of the same redundancy.
+    per (candidate x user title) — the other half of the same redundancy.
+
+    The rungs read top-down and the FIRST match wins, so each one means "this and not
+    anything better".
+
+    `surfaces` is every (root, level) reading of the job title — the engine's
+    `title_root` where the caller has it, AND this file's own seniority strip. They are
+    tried TOGETHER, never one instead of the other. That is the root-title MAX property,
+    and folding the two readings into one slot silently broke it: measured, 320 pairs
+    scored LOWER with the engine root than without, because a root like "foundation
+    model data" drops the head noun the local strip keeps. Only the root-dependent rungs
+    scan the surfaces (at most two), so the ladder is not walked twice.
     """
-    key, words, stripped = want
+    key, words, root, sen = want
     if not key:
         return _TIER_NONE
     if key == got:
-        return _TIER_EXACT
+        return (
+            _TIER_ROLE_LEVEL  # word for word — the same rung as role+level, see above
+        )
+    if root:
+        # Same role. The level decides whether it is the top rung: a job carrying a
+        # seniority the user did not ask for is not the same job, it is that job one
+        # rung up or down, and 2,932 pairs sit in that gap. Best across the surfaces —
+        # one reading matching at the top rung is not undone by the other missing.
+        hit = max(
+            (
+                _TIER_ROLE_LEVEL if sen == got_sen else _TIER_ROLE
+                for got_root, got_sen in surfaces
+                if root == got_root
+            ),
+            default=0,
+        )
+        if hit:
+            return hit
     if words <= got_words:
-        return _TIER_ALL_WORDS
-    if stripped == _strip_seniority(got):
-        return _TIER_CORE
+        return _TIER_ALL_WORDS  # your words, but the role is something else
+    if root and any(
+        got_root and root.split()[-1] == got_root.split()[-1]
+        for got_root, _ in surfaces
+    ):
+        # The head noun — "engineer", "analyst", "nurse". Weak, and 30.6% of the board:
+        # ordering it above bare word-overlap is the difference between a ranked tail
+        # and a coin flip.
+        return _TIER_HEAD_NOUN
+    # Seniority and level tokens are NOT role evidence. Without this, "Senior Operations
+    # Manager" scored on the overlap rung for someone wanting "Founding AI Engineer" —
+    # they share the word "senior" and nothing else. 84 pairs in the corpus were this
+    # exact artifact, and it is the one shape on this rung that is plainly not a match.
+    if (words - _NOT_ROLE_WORDS) & (got_words - _NOT_ROLE_WORDS):
+        return _TIER_OVERLAP
     return _TIER_NONE
 
 
@@ -385,20 +534,19 @@ def title_score(
     `job_title_root` defaults to "" so every caller that predates the column, and the
     234 goldens, score exactly as they did.
     """
-    got = norm_key(job_title)  # once per candidate, not once per user title
-    root = norm_key(job_title_root)
-    if root == got:
-        root = ""  # the common case: nothing was stripped, so do not compare twice
-    if not got and not root:
+    got = norm_key(job_title)
+    if not got:
         return _TIER_NONE, False
-    surfaces = [(g, set(g.split())) for g in (got, root) if g]
+    got_words = set(got.split())
+    surfaces = _surfaces(got, job_title_root)
+
     best = max(
-        (_tier(_prepared(t), g, gw) for t in titles or [] if t for g, gw in surfaces),
+        (_tier(_prepared(t), got, got_words, surfaces) for t in titles or [] if t),
         default=0,
     )
     if best:
         return best, False
     for t in related_titles or []:
-        if t and any(_tier(_prepared(t), g, gw) for g, gw in surfaces):
+        if t and _tier(_prepared(t), got, got_words, surfaces):
             return _TIER_RELATED, True
     return _TIER_NONE, False

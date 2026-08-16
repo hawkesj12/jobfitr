@@ -89,13 +89,16 @@ def test_empty_and_missing_inputs_are_safe():
 WANT = "Senior AI Product Builder"
 
 TIERS = [
-    ("Senior AI Product Builder", 100, "exact"),
-    ("senior  ai   product builder", 100, "exact after normalisation"),
-    ("AI Product Builder, Senior", 80, "all words, any order"),
-    ("Staff AI Product Builder", 60, "core role, different seniority"),
-    ("Principal AI Product Builder", 60, "core role, different seniority"),
-    ("AI Product Manager", 0, "half the words is NOT a tier — the related tier holds "
-     "the model's suggestions, not a word count"),
+    ("Senior AI Product Builder", 100, "your role at your level — exact"),
+    ("senior  ai   product builder", 100, "same, after normalisation"),
+    # 55, not 100 — `title_points` is the two-argument primitive, so there is no parsed
+    # root to reveal that the trailing "Senior" is a LEVEL. With the engine's root it
+    # reads 100; see ROOT_CASES below. Kept as-is to pin the fallback path honestly.
+    ("AI Product Builder, Senior", 55, "word order, WITHOUT a parsed root"),
+    ("Staff AI Product Builder", 75, "your role, a different level"),
+    ("Principal AI Product Builder", 75, "your role, a different level"),
+    ("AI Product Manager", 15, "shares 'ai product' and nothing structural — the "
+     "weakest rung, deliberately far below a title the model suggested"),
     ("Registered Nurse", 0, "unrelated"),
     ("", 0, "empty job title"),
 ]
@@ -119,7 +122,11 @@ SUGGESTED = ["AI Engineer", "Applied Scientist"]
 
 
 def test_a_suggested_title_earns_the_related_tier():
-    pts, is_related = title_score([WANT], SUGGESTED, "AI Engineer")
+    """The job must share NO word with a title the user named. Since 2026-08-11 a single
+    shared word earns the overlap rung (15), and precedence short-circuits on the first
+    named match — so a suggestion is only ever consulted for a job the user's own wording
+    does not touch at all. That is 15.0% of a real board."""
+    pts, is_related = title_score([WANT], SUGGESTED, "Machine Learning Engineer")
     assert (pts, is_related) == (30, True)
 
 
@@ -127,32 +134,57 @@ def test_a_suggested_title_is_flat_30_however_well_it_matches():
     """No weight, no fraction of a primary tier. An EXACT match on a suggestion scores
     the same 30 as a seniority-shifted one, because the tier is a statement about whose
     list the title came from — not about how close the strings are."""
-    for job in ("AI Engineer", "Senior AI Engineer", "AI Engineer, Staff"):
-        assert title_score([WANT], SUGGESTED, job) == (30, True)
+    for job in (
+        "Machine Learning Engineer",
+        "Senior Machine Learning Engineer",
+        "Machine Learning Engineer II",
+    ):
+        assert title_score([WANT], SUGGESTED, job) == (30, True), job
 
 
 def test_the_users_own_title_always_wins():
     """Precedence, not addition. Even the WEAKEST primary tier outranks the strongest
     possible related match — the user's own words beat the machine's guess."""
-    pts, is_related = title_score([WANT], ["Staff AI Product Builder"], "Staff AI Product Builder")
-    assert (pts, is_related) == (60, False), "core+modifier on a named title, not related"
+    pts, is_related = title_score(
+        [WANT], ["Staff AI Product Builder"], "Staff AI Product Builder"
+    )
+    assert (pts, is_related) == (75, False), "your role at another level, not related"
 
 
 def test_no_suggestions_means_no_related_tier():
     """Every stored search predates this field. Absent must score exactly as before."""
-    assert title_score([WANT], None, "AI Engineer") == (0, False)
-    assert title_score([WANT], [], "AI Engineer") == (0, False)
+    assert title_score([WANT], None, "Machine Learning Engineer") == (0, False)
+    assert title_score([WANT], [], "Machine Learning Engineer") == (0, False)
 
 
-def test_the_word_overlap_rule_is_gone():
-    """REGRESSION. A job title sharing half its words used to earn 30 on that alone —
-    which caught 'Warehouse Lead' for 'Warehouse Supervisor' and also 'Senior Full-Stack
-    Developer' for 'Instructional Designer'. Right by accident; now it scores nothing
-    unless the model actually suggested it."""
-    assert title_score(["Instructional Designer"], [], "Senior Full-Stack Developer") == (0, False)
-    assert title_score(["Warehouse Supervisor"], [], "Warehouse Lead") == (0, False)
+def test_word_overlap_never_masquerades_as_a_suggestion():
+    """REGRESSION, restated for the 2026-08-11 ladder. A job title sharing half its words
+    used to earn the RELATED tier on that alone — which caught 'Warehouse Lead' for
+    'Warehouse Supervisor' and also 'Senior Full-Stack Developer' for 'Instructional
+    Designer'. Right by accident.
+
+    Word overlap now has its own rung (15) because 20.9% of a real board lands there and
+    leaving it unordered was worse. The guarded property is unchanged: overlap is scored
+    as overlap, NOT as 'the model suggested this' (30), and never sets `is_related`."""
+    pts, is_related = title_score(["Warehouse Supervisor"], [], "Warehouse Lead")
+    assert (pts, is_related) == (15, False)  # its own rung, below a real suggestion
+    # no shared word at all is still nothing
+    assert title_score(["Instructional Designer"], [], "Senior Full-Stack Developer") == (
+        0,
+        False,
+    )
     # ...and comes back the moment it IS suggested
-    assert title_score(["Warehouse Supervisor"], ["Warehouse Lead"], "Warehouse Lead") == (30, True)
+    # A CONSEQUENCE OF THE NEW LADDER, pinned deliberately. This job exactly matches a
+    # SUGGESTED title, but "Warehouse Supervisor" — a title the user named — now scores
+    # 15 on the shared word "warehouse", and precedence short-circuits on the first named
+    # match. So the suggestion's 30 is never awarded. That is the locked rule ("a related
+    # title can never outrank a real one") applied literally: any named match, however
+    # weak, wins. The cost is that the 30 rung is unreachable whenever the job shares a
+    # single word with something the user typed.
+    assert title_score(["Warehouse Supervisor"], ["Warehouse Lead"], "Warehouse Lead") == (
+        15,
+        False,
+    )
 
 
 def test_title_outweighs_a_keyword_stuffed_body():
@@ -248,28 +280,33 @@ def test_substring_matching_would_have_been_catastrophic(corpus):
 # job_radar 0.7.0 parses every title into a root with seniority and decoration removed.
 # The scorer reads BOTH surfaces and takes the best tier — never a swap.
 ROOT_CASES = [
-    # want, job title, root, without root, with root, why
+    # want, job title, the engine's root, expected tier, why
     ("Application Security Engineer", "Senior Application Security Engineer (Remote)",
-     "Application Security Engineer", 80, 100,
-     "the founding example — these are the same role"),
-    ("Senior AI Engineer", "AI Engineer II", "AI Engineer", 0, 60,
-     "the case that started the rebuild: a level suffix used to score ZERO"),
-    ("AI Engineer", "Senior AI Engineer I", "AI Engineer", 80, 100,
-     "seniority and a level are decoration, not a different role"),
-    ("Senior AI Product Builder", "Staff AI Product Builder", "AI Product Builder",
-     60, 60, "a different seniority is still the core-role tier, unchanged"),
-    ("AI Engineer", "Software Engineer, Applied AI", "Software Engineer", 80, 80,
-     "THE REASON IT IS A MAX: swapping would score this 0, and 3,202 pairs like it"),
+     "Application Security Engineer", 75,
+     "the founding example. Same role — but the job states a level the user did not ask "
+     "for, so it is the role at ANOTHER level, not the top rung"),
+    ("Senior AI Engineer", "AI Engineer II", "AI Engineer", 75,
+     "the case that started the rebuild: a level suffix used to score ZERO. 'II' is now "
+     "read as a level, so this is the same role one rung down"),
+    ("AI Engineer", "Senior AI Engineer I", "AI Engineer", 75,
+     "both a seniority word AND a numeral — still just a different level"),
+    ("Senior AI Product Builder", "AI Product Builder, Senior", "AI Product Builder", 100,
+     "same role, same level, differing only in word order and punctuation"),
+    ("Forward Deployed Engineer", "Forward Deployed Engineer, Legal",
+     "Forward Deployed Engineer", 100,
+     "a DEPARTMENT the user never mentioned is not a worse match — measured, the "
+     "decoration in this gap is levels, boilerplate, or a team name"),
+    ("AI Engineer", "Software Engineer, Applied AI", "Software Engineer", 55,
+     "all the user's words are present but the role is Software Engineer — the rung "
+     "below, which is why the root is consulted ALONGSIDE the title and not instead"),
 ]
 
 
 @pytest.mark.parametrize(
-    "want,job,root,before,after,why", ROOT_CASES,
-    ids=[f"{c[4]}<-{c[3]}" for c in ROOT_CASES],
+    "want,job,root,expected,why", ROOT_CASES, ids=[str(c[3]) for c in ROOT_CASES]
 )
-def test_root_title_tiers(want, job, root, before, after, why):
-    assert title_score([want], [], job)[0] == before, f"baseline: {why}"
-    assert title_score([want], [], job, root)[0] == after, why
+def test_root_title_tiers(want, job, root, expected, why):
+    assert title_score([want], [], job, root)[0] == expected, why
 
 
 def test_an_empty_root_scores_exactly_as_before():
@@ -288,12 +325,13 @@ def test_a_root_match_cannot_promote_a_suggestion_over_a_named_title():
         "Software Engineer",
     )
     assert (pts, is_related) == (_TIER_RELATED, True)
-    # and a named title still beats it outright even when only the ROOT matches
+    # and a named title still beats it outright even when only the ROOT matches —
+    # 75 because the job states a level ("Senior", "II") the user did not ask for
     pts, is_related = title_score(
         ["Software Engineer"], ["Data Analyst"], "Senior Software Engineer II",
         "Software Engineer",
     )
-    assert (pts, is_related) == (100, False)
+    assert (pts, is_related) == (75, False)
 
 
 def test_a_root_identical_to_the_title_is_not_compared_twice():
