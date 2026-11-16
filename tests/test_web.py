@@ -465,3 +465,13 @@ def test_discovered_write_failure_is_reported_not_silent(tmp_path, monkeypatch, 
 
 
 
+
+
+def test_caddy_sends_the_same_security_headers_as_the_app():
+    # Caddy's file_server answers the page itself, so the app's middleware never sees it;
+    # flip.sh carries a copy of the headers and this keeps the copy from drifting.
+    from pathlib import Path
+
+    flip = (Path(__file__).parent.parent / "deploy" / "slots" / "flip.sh").read_text()
+    for name, value in server.SECURITY_HEADERS.items():
+        assert f'?{name} "{value}"' in flip, name

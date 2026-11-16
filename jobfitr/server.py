@@ -209,6 +209,9 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 # set HERE and not in deploy/Caddyfile for one reason: `deploy-slot.sh` never installs
 # Caddy config or unit files, so a header that lives there ships only if someone
 # remembers a manual step. Here it ships with the code and the test suite asserts it.
+# BUT this covers only what the app answers: /api/*. In production Caddy serves the page
+# and static files itself, so deploy/slots/flip.sh sets the same headers there (a test
+# keeps the two identical), and they reach the box only when flip.sh next runs.
 #
 # The policy is as tight as the page allows. Everything is same-origin: two script files,
 # one stylesheet, no CDN, no inline script. `data:` images are the favicon and the grain

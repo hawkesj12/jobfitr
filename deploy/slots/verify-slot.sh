@@ -288,6 +288,8 @@ fi
 
 # 5d. SECURITY HEADERS, set by the app (server.SECURITY_HEADERS) so they ship with the
 # code rather than depending on a Caddy config this deploy never installs.
+# This tests the APP'S PORT, not Caddy. The live page and static files are served by
+# Caddy's file_server with headers from flip.sh; this gate cannot see those.
 hdrs=$(curl -s -D - -o /dev/null --max-time 20 "${base}/" 2>/dev/null | tr -d '\r' | tr 'A-Z' 'a-z')
 missing=""
 for h in content-security-policy strict-transport-security x-content-type-options x-frame-options; do
